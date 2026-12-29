@@ -84,7 +84,7 @@ interface PreciseResult {
     summary: string;
     recommendation: string;
     skill_assessments: SkillAssessment[];
-    proctoring: Proctoring;
+    proctoring: Proctoring | null;
     malpractice_flags: MalpracticeFlag[];
     strengths: string[];
     weaknesses: string[];
@@ -100,6 +100,8 @@ interface ResultsData {
     status: string;
     precise: PreciseResult | null;
     detailed: string | null;
+    /** Short-lived signed S3 link to the session recording. */
+    recording?: { url: string; audio_only: boolean; expires_in: number } | null;
     created_at: string | null;
 }
 
@@ -321,6 +323,20 @@ export default function ResultsPage() {
                             <p className="text-base text-foreground/90 leading-relaxed">{p.summary}</p>
                         </div>
 
+                        {/* Recording */}
+                        {data.recording && (
+                            <div className="rounded-2xl border border-border/50 bg-card/30 backdrop-blur-sm p-6">
+                                <h3 className="text-sm font-semibold text-muted-foreground mb-4">
+                                    {data.recording.audio_only ? "Interview Audio" : "Interview Recording"}
+                                </h3>
+                                {data.recording.audio_only ? (
+                                    <audio controls preload="metadata" src={data.recording.url} className="w-full" />
+                                ) : (
+                                    <video controls preload="metadata" src={data.recording.url} className="w-full rounded-xl bg-black aspect-video" />
+                                )}
+                            </div>
+                        )}
+
                         {/* Overall Score + Radar */}
                         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                             <div className="rounded-2xl border border-border/50 bg-card/30 backdrop-blur-sm p-8 flex flex-col items-center justify-center relative">
@@ -447,6 +463,12 @@ export default function ResultsPage() {
                                 <h3 className="text-sm font-semibold text-muted-foreground mb-4 flex items-center gap-2">
                                     <Eye className="h-4 w-4" /> Proctoring Analysis
                                 </h3>
+                                {/* Filled in later by the video (Rekognition) pass; absent for audio-only interviews. */}
+                                {!p.proctoring ? (
+                                    <p className="text-xs text-muted-foreground py-8 text-center">
+                                        Video analysis is still processing, or this interview had no video.
+                                    </p>
+                                ) : (<>
                                 <div className="grid grid-cols-2 gap-3 mb-4">
                                     {[
                                         { label: "Eye Contact", value: p.proctoring.eye_contact_score },
@@ -479,6 +501,7 @@ export default function ResultsPage() {
                                         </ul>
                                     </div>
                                 )}
+                                </>)}
                             </div>
 
                             <div className="rounded-2xl border border-border/50 bg-card/30 backdrop-blur-sm p-6">

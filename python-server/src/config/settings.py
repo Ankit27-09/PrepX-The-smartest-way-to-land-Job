@@ -31,6 +31,31 @@ class Settings:
     def groq_api_key(self) -> str:
         return os.getenv("GROQ_API_KEY", "")
 
+    # ── Interview report Lambda ──────────────────────────────────────────
+    @property
+    def internal_api_secret(self) -> str:
+        """Shared secret the `interview-report` Lambda sends as X-Internal-Secret."""
+        return os.getenv("INTERNAL_API_SECRET", "")
+
+    # ── Interview artifacts in S3 (transcript.json, proctoring.json, recording.mp4) ──
+    # Dedicated names: career_voice.py loads agents/.env with override=True, which
+    # defines the agent's write-only AWS_* keys.
+    @property
+    def results_s3_access_key(self) -> str:
+        return os.getenv("RESULTS_S3_ACCESS_KEY", "")
+
+    @property
+    def results_s3_secret_key(self) -> str:
+        return os.getenv("RESULTS_S3_SECRET_KEY", "")
+
+    @property
+    def results_s3_bucket(self) -> str:
+        return os.getenv("RESULTS_S3_BUCKET", "")
+
+    @property
+    def results_s3_region(self) -> str:
+        return os.getenv("RESULTS_S3_REGION", "ap-south-1")
+
     # ── MongoDB ──────────────────────────────────────────────────────────
     @property
     def mongodb_uri(self) -> str:

@@ -59,9 +59,11 @@ async def extract_job_details(jd_text: str) -> JobDetails:
                 "content": prompt,
             },
         ],
-        model="llama-3.3-70b-versatile",
+        # llama-3.3-70b-versatile was retired by Groq; gpt-oss-120b is a reasoning model,
+        # so leave headroom for its reasoning tokens in max_tokens.
+        model="openai/gpt-oss-120b",
         temperature=0.1,
-        max_tokens=2000,
+        max_tokens=4000,
         response_format={"type": "json_object"},
     )
 

@@ -23,8 +23,8 @@ from src.utils.image import is_image_data, looks_like_base64, resize_base64_imag
 
 # ── Models ────────────────────────────────────────────────────────────────────
 
-_SUMMARISE_MODEL = "gemini-2.5-pro"
-_VISION_MODEL = "gemini-2.5-pro"
+_SUMMARISE_MODEL = "gemini-3-flash-preview"
+_VISION_MODEL = "gemini-3-flash-preview"
 _EMBEDDING_MODEL = "models/gemini-embedding-001"
 
 

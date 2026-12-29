@@ -6,12 +6,16 @@ import json
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import jwt
 from bson import ObjectId
-from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Cookie, Header
+import asyncio
+import hmac
+import logging
+
+from fastapi import APIRouter, UploadFile, File, HTTPException, Query, Cookie, Header, BackgroundTasks
 from fastapi.responses import JSONResponse
 from livekit.api import AccessToken, VideoGrants, RoomAgentDispatch, RoomConfiguration
 
@@ -52,6 +56,10 @@ from src.models.interview import (
 from src.services.interview.pdf_service import extract_text_from_pdf
 from src.services.interview.groq_service import extract_job_details
 from src.services.interview.coding_questions_service import get_random_question
+from src.services.interview.report_service import generate_report
+from src.services.interview import artifacts_service as artifacts
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_object_id(id_string: str, label: str = "ID") -> ObjectId:
@@ -416,8 +424,10 @@ async def get_results(
         if not interview:
             raise HTTPException(status_code=404, detail="Results not found for this interview.")
 
+    await _sync_from_s3(interview_id)
     result = await collection.find_one({"interview_id": interview_id})
-    if not result:
+    # A results doc can exist before the report does (proctoring may land first).
+    if not result or not result.get("precise"):
         raise HTTPException(status_code=404, detail="Results not found for this interview.")
 
     return {
@@ -425,8 +435,99 @@ async def get_results(
         "status": result.get("status", "completed"),
         "precise": result.get("precise"),
         "detailed": result.get("detailed"),
+        "recording": await _recording_link(interview_id),
         "created_at": result.get("created_at", "").isoformat() if result.get("created_at") else None,
     }
+
+
+async def _recording_link(interview_id: str) -> dict | None:
+    """Short-lived link to the session recording (bucket stays private)."""
+    if not artifacts.configured():
+        return None
+    try:
+        if not await artifacts.last_modified(interview_id, "recording.mp4"):
+            return None
+        interview = await MongoDB.get_collection("interviews").find_one(
+            {"_id": ObjectId(interview_id)}, {"interview_settings": 1}
+        ) or {}
+        mode = (interview.get("interview_settings") or {}).get("interview_mode", "3d-avatar")
+        expires_in = 3600
+        return {
+            "url": artifacts.presigned_url(interview_id, "recording.mp4", expires_in),
+            # Voice-mode interviews are recorded audio-only by the agent.
+            "audio_only": mode == "voice-only",
+            "expires_in": expires_in,
+        }
+    except Exception:  # noqa: BLE001 — a missing video must never break the report
+        logger.exception("Could not create recording link for %s", interview_id)
+        return None
+
+
+_S3_SYNC_INTERVAL = timedelta(seconds=10)
+_STALE_PROCESSING = timedelta(minutes=5)
+
+
+async def _sync_from_s3(interview_id: str) -> None:
+    """Pull mode: build/refresh the report from artifacts in S3.
+
+    - transcript.json newer than the current report → (re)generate it
+      (a rejoin uploads a longer transcript, so the report is refreshed)
+    - proctoring.json newer than what was merged → merge it
+    Throttled so polling clients don't hit S3 on every request.
+    """
+    if not artifacts.configured():
+        return
+    results_col = MongoDB.get_collection("results")
+    now = datetime.now(timezone.utc)
+    doc = await results_col.find_one({"interview_id": interview_id}) or {}
+
+    checked = doc.get("s3_checked_at")
+    if checked and now - checked.replace(tzinfo=timezone.utc) < _S3_SYNC_INTERVAL:
+        return
+    await results_col.update_one(
+        {"interview_id": interview_id},
+        {"$set": {"s3_checked_at": now}, "$setOnInsert": {"interview_id": interview_id, "created_at": now}},
+        upsert=True,
+    )
+
+    def _aware(dt):
+        return dt.replace(tzinfo=timezone.utc) if dt and dt.tzinfo is None else dt
+
+    try:
+        # ── Report from transcript.json ────────────────────────────────
+        transcript_at = await artifacts.last_modified(interview_id, "transcript.json")
+        report_basis = _aware(doc.get("transcript_version") or doc.get("generated_at"))
+        processing = doc.get("status") == "processing" and \
+            now - _aware(doc.get("updated_at") or now) < _STALE_PROCESSING
+        if transcript_at and not processing and (not doc.get("precise") or not report_basis or transcript_at > report_basis):
+            if doc.get("status") != "failed" or transcript_at > _aware(doc.get("updated_at") or now):
+                payload = await artifacts.get_json(interview_id, "transcript.json")
+                if payload:
+                    await results_col.update_one(
+                        {"interview_id": interview_id},
+                        {"$set": {"status": "processing", "updated_at": now, "transcript_version": transcript_at}},
+                    )
+                    asyncio.create_task(_generate_and_store(interview_id, payload))
+
+        # ── Proctoring from proctoring.json ────────────────────────────
+        proctoring_at = await artifacts.last_modified(interview_id, "proctoring.json")
+        merged_at = _aware(doc.get("proctoring_version"))
+        if proctoring_at and (not merged_at or proctoring_at > merged_at):
+            data = await artifacts.get_json(interview_id, "proctoring.json")
+            if data:
+                await results_col.update_one(
+                    {"interview_id": interview_id},
+                    {"$set": {
+                        "video_proctoring": {
+                            "proctoring": data.get("proctoring"),
+                            "malpractice_flags": data.get("malpractice_flags", []),
+                        },
+                        "proctoring_version": proctoring_at,
+                    }},
+                )
+                await _save_merged(interview_id)
+    except Exception:  # noqa: BLE001 — S3 trouble shouldn't break the results endpoints
+        logger.exception("S3 sync failed for %s", interview_id)
 
 
 @results_router.get("/{interview_id}/precise")
@@ -479,12 +580,13 @@ async def get_results_status(interview_id: str):
 
     _validate_object_id(interview_id, "interview ID")
 
+    await _sync_from_s3(interview_id)
     result = await results_col.find_one(
         {"interview_id": interview_id},
-        {"status": 1, "interview_id": 1},
+        {"status": 1, "interview_id": 1, "precise": 1, "error": 1},
     )
 
-    if not result:
+    if not result or not result.get("precise"):
         interview = await interviews_col.find_one({"_id": ObjectId(interview_id)})
         if not interview:
             raise HTTPException(status_code=404, detail="Interview not found.")
@@ -492,6 +594,9 @@ async def get_results_status(interview_id: str):
             "interview_id": interview_id,
             "results_ready": False,
             "interview_status": interview.get("status", "unknown"),
+            # "processing" while the report is generated, "failed" if it errored.
+            "results_status": (result or {}).get("status"),
+            "error": (result or {}).get("error"),
         }
 
     return {
@@ -499,6 +604,130 @@ async def get_results_status(interview_id: str):
         "results_ready": True,
         "status": result.get("status"),
     }
+
+
+# ── Called by the `interview-report` Lambda (S3 → Lambda → here) ──────────
+
+
+def _require_internal_secret(secret: str | None) -> None:
+    expected = settings.internal_api_secret
+    if not expected:
+        raise HTTPException(status_code=503, detail="INTERNAL_API_SECRET is not configured.")
+    if not secret or not hmac.compare_digest(secret, expected):
+        raise HTTPException(status_code=401, detail="Invalid internal secret.")
+
+
+async def _save_merged(interview_id: str) -> None:
+    """Combine the LLM report and the video proctoring, whichever arrived first."""
+    results_col = MongoDB.get_collection("results")
+    doc = await results_col.find_one({"interview_id": interview_id})
+    if not doc or not doc.get("precise"):
+        return
+    precise = dict(doc["precise"])
+    video = doc.get("video_proctoring") or {}
+    if video.get("proctoring"):
+        precise["proctoring"] = video["proctoring"]
+    precise["malpractice_flags"] = list(doc.get("transcript_flags") or []) + list(video.get("malpractice_flags") or [])
+    await results_col.update_one(
+        {"interview_id": interview_id},
+        {"$set": {"precise": precise, "updated_at": datetime.now(timezone.utc)}},
+    )
+
+
+async def _generate_and_store(interview_id: str, payload: dict) -> None:
+    results_col = MongoDB.get_collection("results")
+    interviews_col = MongoDB.get_collection("interviews")
+    try:
+        interview = await interviews_col.find_one({"_id": ObjectId(interview_id)}) or {}
+        precise, detailed = await generate_report(interview, payload)
+        await results_col.update_one(
+            {"interview_id": interview_id},
+            {
+                "$set": {
+                    "status": "completed",
+                    "precise": precise,
+                    "transcript_flags": precise.get("malpractice_flags", []),
+                    "detailed": detailed,
+                    "transcript": payload.get("transcript", []),
+                    "recording_url": payload.get("recording_url"),
+                    "duration_seconds": payload.get("duration_seconds"),
+                    "error": None,
+                    "generated_at": datetime.now(timezone.utc),
+                    "updated_at": datetime.now(timezone.utc),
+                },
+                "$setOnInsert": {"created_at": datetime.now(timezone.utc)},
+            },
+            upsert=True,
+        )
+        await _save_merged(interview_id)
+        await interviews_col.update_one(
+            {"_id": ObjectId(interview_id)},
+            {"$set": {"status": "analyzed", "updated_at": datetime.now(timezone.utc)}},
+        )
+        logger.info("Report generated for interview %s", interview_id)
+    except Exception as e:  # noqa: BLE001 — surface any failure on the results doc
+        logger.exception("Report generation failed for %s", interview_id)
+        await results_col.update_one(
+            {"interview_id": interview_id},
+            {"$set": {"status": "failed", "error": str(e)[:500], "updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+
+
+@results_router.post("/{interview_id}/generate", status_code=202)
+async def generate_results(
+    interview_id: str,
+    payload: dict,
+    background_tasks: BackgroundTasks,
+    x_internal_secret: str | None = Header(None),
+):
+    """Score a finished interview from its transcript (S3 transcript.json → Lambda → here).
+
+    Replies immediately: the Lambda's HTTP timeout is 20s and an S3-triggered
+    Lambda that errors is retried, which would generate duplicate reports.
+    """
+    _require_internal_secret(x_internal_secret)
+    obj_id = _validate_object_id(interview_id, "interview ID")
+    if not await MongoDB.get_collection("interviews").find_one({"_id": obj_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Interview not found.")
+
+    await MongoDB.get_collection("results").update_one(
+        {"interview_id": interview_id},
+        {
+            "$set": {"status": "processing", "updated_at": datetime.now(timezone.utc)},
+            "$setOnInsert": {"interview_id": interview_id, "created_at": datetime.now(timezone.utc)},
+        },
+        upsert=True,
+    )
+    background_tasks.add_task(_generate_and_store, interview_id, payload)
+    return {"interview_id": interview_id, "status": "processing"}
+
+
+@results_router.post("/{interview_id}/proctoring")
+async def merge_proctoring(
+    interview_id: str,
+    payload: dict,
+    x_internal_secret: str | None = Header(None),
+):
+    """Merge Rekognition proctoring metrics (Lambda SNS path) into the report."""
+    _require_internal_secret(x_internal_secret)
+    _validate_object_id(interview_id, "interview ID")
+    await MongoDB.get_collection("results").update_one(
+        {"interview_id": interview_id},
+        {
+            "$set": {
+                "video_proctoring": {
+                    "proctoring": payload.get("proctoring"),
+                    "malpractice_flags": payload.get("malpractice_flags", []),
+                },
+                "updated_at": datetime.now(timezone.utc),
+            },
+            "$setOnInsert": {"interview_id": interview_id, "status": "processing", "created_at": datetime.now(timezone.utc)},
+        },
+        upsert=True,
+    )
+    await _save_merged(interview_id)
+    return {"interview_id": interview_id, "status": "merged"}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
